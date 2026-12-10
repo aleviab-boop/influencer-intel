@@ -21,6 +21,11 @@ import { ogFetch, ogMeta, ogImage, decodeEntities } from './og-proxy';
 // default: those accounts were suspended and the account-free public-page path
 // (og proxy) now serves profiles. Set IG_ACCOUNT_POOL=on to try the pool first again.
 const ACCOUNT_POOL_ENABLED = process.env.IG_ACCOUNT_POOL === 'on';
+
+// Below this many followers an account isn't a usable influencer result — it's
+// usually a guessed/squatted handle or an empty page. Shared by the seed guesser
+// and the search result filter (discover-live).
+export const MIN_CREATOR_FOLLOWERS = 1000;
 import { apifyHashtag, apifyProfileOrNull, apifyProfilesBatch } from './apify';
 import type { ScrapedProfile } from './instagram-scraper';
 
@@ -1117,7 +1122,10 @@ export async function resolveTopicToSeeds(
     probed++;
     const user = await fetchProfile(handle, budgetMs - (Date.now() - startedAt));
     await sleep(delayMs);
-    if (user?.username) {
+    // A guessed "<city><niche>" handle usually exists only as an empty or
+    // squatted account (e.g. @bangalorefood, 55 followers). Those are junk as
+    // results AND useless as crawl seeds, so only keep guesses with real reach.
+    if (user?.username && (user.edge_followed_by?.count ?? 0) >= MIN_CREATOR_FOLLOWERS) {
       matches.push({
         handle: user.username,
         full_name: user.full_name ?? '',

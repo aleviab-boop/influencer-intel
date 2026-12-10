@@ -84,6 +84,7 @@ export async function GET(req: NextRequest) {
        FROM creators
        WHERE platform = 'instagram' AND is_active = true
          AND tags @> ARRAY[$1]::text[]
+         AND (follower_count IS NULL OR follower_count >= 1000) -- MIN_CREATOR_FOLLOWERS: hide guessed/empty handles
        ORDER BY follower_count DESC NULLS LAST
        LIMIT 80`,
       [`search:${id}`],

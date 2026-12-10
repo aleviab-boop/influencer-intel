@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getBolticClient } from '@influencer-intel/shared/db';
-import { tokenize, STATE_CITIES, profilesFromHandles, type LiveProfile } from '@/lib/live-discovery';
+import { tokenize, STATE_CITIES, profilesFromHandles, MIN_CREATOR_FOLLOWERS, type LiveProfile } from '@/lib/live-discovery';
 import { searchCreatorsInDb } from '@/lib/creator-db-search';
 
 export const runtime = 'nodejs';
@@ -73,7 +73,8 @@ export async function POST(req: NextRequest) {
   const tokens = tokenize(prompt);
   let results: LiveProfile[] = [];
   try {
-    results = await searchCreatorsInDb(tokens, 60);
+    // Same floor as the Lander: sub-1K rows are guessed/empty handles, not creators.
+    results = await searchCreatorsInDb(tokens, 60, { minFollowers: MIN_CREATOR_FOLLOWERS });
   } catch (err) {
     console.error('[crawl-search] db search failed:', err);
   }

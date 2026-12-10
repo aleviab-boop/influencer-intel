@@ -22,6 +22,7 @@ import {
   extractContact,
   fetchOgProfileMeta,
   STATE_CITIES,
+  MIN_CREATOR_FOLLOWERS,
   type LiveProfile,
 } from '@/lib/live-discovery';
 import { searchCreatorsInDb } from '@/lib/creator-db-search';
@@ -830,7 +831,11 @@ export async function POST(req: NextRequest) {
       // natural top spot via srcRank) restores "OpenAI search on top" like before.
       if (p.from_ai) return true;
       if (p.unverified) return false;
-      return p.followers > 0;
+      // The user's own imported list is always shown, whatever its size.
+      if (p.curated) return p.followers > 0;
+      // Sub-1K accounts are almost always guessed/empty handles (@bangalorefood,
+      // @mumbaihome), not creators — keep them off the results page.
+      return p.followers >= MIN_CREATOR_FOLLOWERS;
     })
     .sort((a, b) => {
       // ① Source priority: OpenAI first, then DB, then live crawl.
