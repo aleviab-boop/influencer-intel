@@ -32,6 +32,10 @@ export interface PublicPost {
   caption: string;
   /** false when the post page couldn't be read (likes/comments are unknown, not 0) */
   enriched: boolean;
+  /** the post page was requested (even if it failed) — don't retry until the next full scrape */
+  tried?: boolean;
+  /** the creator hides like counts on this post (date / caption / thumbnail still known) */
+  likes_hidden?: boolean;
 }
 
 export interface PublicProfile {
@@ -151,11 +155,15 @@ export function parseProfilePage(handle: string, body: string): ScrapeResult {
 }
 
 /** Parse a logged-out post page's og: tags. Exported for tests. */
-export function parsePostPage(body: string): Pick<PublicPost, 'likes' | 'comments' | 'taken_at' | 'caption' | 'thumbnail'> | null {
+export function parsePostPage(
+  body: string,
+): (Pick<PublicPost, 'likes' | 'comments' | 'taken_at' | 'caption' | 'thumbnail'> & { counts: boolean }) | null {
   const desc = ogMeta(body, 'og:description');
+  if (!desc) return null;
   // "1,003 likes, 23 comments - kabitaskitchen on December 9, 2026: "caption…""
-  const m = desc?.match(/([\d.,KMB]+)\s+likes?,\s+([\d.,KMB]+)\s+comments?/i);
-  if (!m) return null;
+  // When the creator hides like counts, the "N likes, N comments - " prefix is
+  // missing but date / caption / thumbnail are still there — keep those.
+  const m = desc.match(/([\d.,KMB]+)\s+likes?,\s+([\d.,KMB]+)\s+comments?/i);
   let taken_at: number | null = null;
   const ts = body.match(/"taken_at":(\d{9,11})/)?.[1];
   if (ts) taken_at = Number(ts);
@@ -167,8 +175,9 @@ export function parsePostPage(body: string): Pick<PublicPost, 'likes' | 'comment
   const title = decodeEntities(ogMeta(body, 'og:title') ?? '');
   const cm = title.match(/on Instagram:\s*["“”]?([\s\S]+?)["“”]?\s*$/i);
   return {
-    likes: parseCountToken(m[1] ?? ''),
-    comments: parseCountToken(m[2] ?? ''),
+    counts: Boolean(m),
+    likes: m ? parseCountToken(m[1] ?? '') : 0,
+    comments: m ? parseCountToken(m[2] ?? '') : 0,
     taken_at,
     caption: (cm?.[1] ?? '').trim().slice(0, 300),
     thumbnail: ogImage(body),
@@ -205,21 +214,27 @@ export async function scrapePublicProfile(rawHandle: string, opts: ScrapeOptions
   if (parsed.status !== 'ok') return parsed;
   const profile = parsed.profile;
 
-  const targets = profile.grid.slice(0, Math.max(0, posts));
+  await enrichPosts(profile.grid.slice(0, Math.max(0, posts)), concurrency, postTimeoutMs);
+  profile.engagement = engagementPct(profile.followers, profile.grid);
+  return { status: 'ok', profile };
+}
+
+// Open each post's public page and fill likes / comments / date / caption /
+// thumbnail in place. Posts whose page can't be read stay `enriched: false`.
+async function enrichPosts(targets: PublicPost[], concurrency: number, timeoutMs: number): Promise<void> {
   let i = 0;
   const worker = async () => {
     while (i < targets.length) {
       const post = targets[i++]!;
-      const page = await ogFetch(post.url, postTimeoutMs);
+      post.tried = true;
+      const page = await ogFetch(post.url, timeoutMs);
       const p = page ? parsePostPage(page) : null;
       if (!p) continue;
-      Object.assign(post, p, { enriched: true });
+      const { counts, ...fields } = p;
+      Object.assign(post, fields, { enriched: counts, likes_hidden: !counts });
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
-
-  profile.engagement = engagementPct(profile.followers, profile.grid);
-  return { status: 'ok', profile };
 }
 
 // ---- DB cache -------------------------------------------------------------------
@@ -258,6 +273,8 @@ function fromCache(handle: string, row: CachedRow): PublicProfile | null {
       taken_at: raw.taken_at == null ? null : Number(raw.taken_at),
       caption: typeof raw.caption === 'string' ? raw.caption : '',
       enriched: likes > 0 || comments > 0,
+      tried: Boolean(raw.tried) || likes > 0 || comments > 0,
+      likes_hidden: Boolean(raw.likes_hidden),
     });
   }
   const followers = Number(row.follower_count ?? 0); // pg returns BIGINT as string
@@ -272,7 +289,9 @@ function fromCache(handle: string, row: CachedRow): PublicProfile | null {
     is_private: false,
     profile_pic_url: row.profile_photo_url,
     grid,
-    engagement: row.engagement_rate != null ? Math.round(Number(row.engagement_rate) * 1000) / 10 : engagementPct(followers, grid),
+    engagement:
+      engagementPct(followers, grid) ??
+      (row.engagement_rate != null ? Math.round(Number(row.engagement_rate) * 1000) / 10 : null),
     scraped_at: row.last_scraped_at ?? new Date(0).toISOString(),
   };
 }
@@ -292,6 +311,8 @@ export async function persistPublicProfile(p: PublicProfile): Promise<void> {
     is_video: g.is_video,
     taken_at: g.taken_at,
     caption: g.caption,
+    tried: Boolean(g.tried || g.enriched),
+    likes_hidden: Boolean(g.likes_hidden),
   }));
   const er = p.engagement != null ? p.engagement / 100 : null;
   const existing = await db.query<{ id: string }>(
@@ -359,7 +380,17 @@ export async function scrapePublicProfileCached(
         [handle, ttlMs],
       );
       const hit = rows[0] ? fromCache(handle, rows[0]) : null;
-      if (hit && hit.grid.length > 0) return { status: 'ok', profile: hit, cached: true };
+      if (hit && hit.grid.length > 0) {
+        // A lighter caller (e.g. search-row stats, 6 posts) may have cached a grid
+        // whose later posts were never opened. If this caller wants more, fetch
+        // just the missing post pages instead of serving a half-filled grid.
+        const missing = hit.grid.slice(0, opts.posts ?? 12).filter((g) => !g.enriched && !g.tried);
+        if (missing.length === 0) return { status: 'ok', profile: hit, cached: true };
+        await enrichPosts(missing, opts.concurrency ?? 3, opts.postTimeoutMs ?? 8_000);
+        hit.engagement = engagementPct(hit.followers, hit.grid);
+        await persistPublicProfile(hit).catch(() => {}); // also records `tried`, so failures aren't refetched
+        return { status: 'ok', profile: hit, cached: true };
+      }
     } catch {
       /* DB unavailable → scrape live */
     }

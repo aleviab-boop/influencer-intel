@@ -72,7 +72,7 @@ interface ProfileData {
   external_url: string | null;
   email: string | null;
   phone: string | null;
-  recent: { shortcode: string; thumbnail: string | null; likes: number; comments: number; is_video: boolean; taken_at: number | null; caption: string }[];
+  recent: { shortcode: string; thumbnail: string | null; likes: number; comments: number; is_video: boolean; taken_at: number | null; caption: string; likes_hidden?: boolean }[];
   related?: { handle: string; full_name: string; is_verified: boolean; profile_pic_url: string | null }[];
   collabs?: { handle: string; count: number }[];
   sponsored_posts?: number;
@@ -304,7 +304,7 @@ function authenticityReport(
   profile: ProfileData,
   engagement: number | null,
 ): AuthReport | null {
-  const recent = profile.recent ?? [];
+  const recent = (profile.recent ?? []).filter((p) => !p.likes_hidden);
   if (recent.length < 1 || profile.followers <= 0) return null;
   const followers = profile.followers;
   const floor = expectedErFloor(followers);
@@ -3230,9 +3230,12 @@ function ProfileSnapshot({ loading, error, profile, refreshing, onRefresh, onDra
       </div>
     );
   }
-  const engagement = profile.followers > 0 && profile.recent.length > 0
+  // Posts where the creator hides like counts carry 0 likes — leave them out of
+  // the average instead of dragging ER down.
+  const countedPosts = profile.recent.filter((p) => !p.likes_hidden);
+  const engagement = profile.followers > 0 && countedPosts.length > 0
     ? Math.round(
-        (profile.recent.reduce((s, p) => s + p.likes + p.comments, 0) / profile.recent.length / profile.followers) * 1000,
+        (countedPosts.reduce((s, p) => s + p.likes + p.comments, 0) / countedPosts.length / profile.followers) * 1000,
       ) / 10
     : (profile.engagement ?? null);
 
@@ -3549,7 +3552,7 @@ function ProfileSnapshot({ loading, error, profile, refreshing, onRefresh, onDra
                     <img src={`/api/ig-image?u=${encodeURIComponent(post.thumbnail)}`} alt="" className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-110" />
                   )}
                   <div className="absolute inset-0 grid place-items-center bg-gradient-to-t from-black/55 to-transparent opacity-0 group-hover:opacity-100 transition-opacity">
-                    <span className="text-white text-[11px] font-semibold drop-shadow">♥ {fmt(post.likes)} · 💬 {fmt(post.comments)}</span>
+                    <span className="text-white text-[11px] font-semibold drop-shadow">{post.likes_hidden ? 'Likes hidden' : <>♥ {fmt(post.likes)} · 💬 {fmt(post.comments)}</>}</span>
                   </div>
                 </a>
               ))}

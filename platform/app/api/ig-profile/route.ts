@@ -676,6 +676,7 @@ interface RecentPost {
   is_video: boolean;
   taken_at: number | null;
   caption: string;
+  likes_hidden?: boolean;
 }
 
 // Compute the deterministic analytics block the drawer renders — authenticity /
@@ -685,7 +686,9 @@ interface RecentPost {
 // (a per-profile view has no brief), so campaign fit weights ER + reach +
 // authenticity and treats niche as neutral.
 function buildAnalytics(followers: number, recent: RecentPost[]) {
-  const samples = recent.map(toPostSample);
+  // Hidden-like posts read as 0 likes; analysing them would understate ER and
+  // flag a healthy creator as suspicious. Use only posts with visible counts.
+  const samples = recent.filter((p) => !p.likes_hidden).map(toPostSample);
   const authenticity = analyzeAuthenticity(followers, samples);
   return {
     authenticity,
@@ -1299,6 +1302,7 @@ async function publicDrawerResponse(
     is_video: g.is_video,
     taken_at: g.taken_at,
     caption: g.caption.slice(0, 200),
+    likes_hidden: g.likes_hidden || undefined,
   }));
 
   const mentionCount = new Map<string, number>();
