@@ -113,7 +113,9 @@ async function resolveAvatar(handle: string): Promise<NextResponse> {
     /* og proxy down → fall through to the live lookup */
   }
 
-  // 3) Live lookup (also refreshes the cached URL via the crawl path elsewhere).
+  // 3) Live lookup via the logged-in account pool — only when that pool is
+  //    re-enabled (IG_ACCOUNT_POOL=on); otherwise the og step above is the last.
+  if (process.env.IG_ACCOUNT_POOL !== 'on') return fail('not found', 404);
   try {
     const infoRes = await igFetch(
       `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(handle)}`,

@@ -8,6 +8,7 @@ import {
   campaignFit,
 } from '@/lib/creator-analytics';
 import { igFetch } from '@/lib/ig-fetch';
+import { scrapePublicProfileCached, type PublicProfile as ScrapedPublicProfile } from '@/lib/public-profile';
 import { apifyProfileOrNull } from '@/lib/apify';
 import type { ScrapedProfile } from '@/lib/instagram-scraper';
 import { getBolticClient } from '@influencer-intel/shared/db';
@@ -1281,6 +1282,93 @@ async function persistApify(handle: string, sp: ScrapedProfile, er: number | nul
   }
 }
 
+// Build the drawer response from an account-free public-page scrape. Mirrors the
+// shape of the live (cookie) path so the drawer renders identically: grid, ER,
+// collabs from captions, related from the DB, demographics + location.
+async function publicDrawerResponse(
+  p: ScrapedPublicProfile,
+  storedDemo: AudienceDemographics | null,
+  storedLoc: CreatorLocation | null,
+): Promise<NextResponse> {
+  const handle = p.handle;
+  const recent: RecentPost[] = p.grid.map((g) => ({
+    shortcode: g.shortcode,
+    thumbnail: g.thumbnail,
+    likes: g.likes,
+    comments: g.comments,
+    is_video: g.is_video,
+    taken_at: g.taken_at,
+    caption: g.caption.slice(0, 200),
+  }));
+
+  const mentionCount = new Map<string, number>();
+  for (const post of recent) {
+    for (const m of post.caption.matchAll(/@([a-z0-9_.]{2,30})/gi)) {
+      const h = m[1]!.toLowerCase().replace(/\.+$/, '');
+      if (h && h !== handle) mentionCount.set(h, (mentionCount.get(h) ?? 0) + 1);
+    }
+  }
+  const collabs = Array.from(mentionCount.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 12)
+    .map(([h, count]) => ({ handle: h, count }));
+
+  let category = '';
+  try {
+    const rows = await getBolticClient().query<{ primary_category: string | null; niche: string | null }>(
+      `SELECT primary_category, niche FROM creators WHERE platform = 'instagram' AND lower(handle) = lower($1) LIMIT 1`,
+      [handle],
+    );
+    category = rows[0]?.primary_category || rows[0]?.niche || '';
+  } catch { /* optional */ }
+
+  const contact = extractContact(p.biography, { externalUrl: null });
+  const [related, demographics, creatorLocation] = await Promise.all([
+    dbRelated(handle, category, p.followers),
+    resolveDemographics(handle, storedDemo, {
+      display_name: p.full_name,
+      bio: p.biography,
+      category,
+      follower_count: p.followers,
+      captions: recent.map((r) => r.caption),
+    }),
+    resolveCreatorLocation(handle, storedLoc, {
+      display_name: p.full_name,
+      bio: p.biography,
+      captions: recent.map((r) => r.caption),
+      brand_handles: collabs.map((c) => c.handle),
+      external_url: contact.link ?? null,
+    }),
+  ]);
+
+  return NextResponse.json({
+    handle,
+    full_name: p.full_name,
+    biography: p.biography,
+    category,
+    followers: p.followers,
+    following: p.following,
+    posts: p.posts,
+    is_verified: p.is_verified,
+    is_private: p.is_private,
+    profile_pic_url: p.profile_pic_url,
+    external_url: contact.link ?? null,
+    email: contact.email ?? null,
+    phone: contact.phone,
+    recent,
+    related,
+    collabs,
+    sponsored_posts: 0,
+    engagement: p.engagement,
+    audience_demographics: demographics,
+    creator_location: creatorLocation,
+    analytics: buildAnalytics(p.followers, recent),
+    source: 'public',
+    last_scraped_at: p.scraped_at,
+    refreshing: false,
+  });
+}
+
 export async function GET(req: NextRequest) {
   const handle = (req.nextUrl.searchParams.get('handle') ?? '').trim().replace(/^@/, '');
   if (!/^[a-z0-9._]{1,30}$/i.test(handle)) {
@@ -1296,10 +1384,24 @@ export async function GET(req: NextRequest) {
   const demoPromise = loadDemographics(handle);
   const locPromise = loadStoredLocation(handle);
 
-  // 1) LIVE via the cookie scraper (through the residential relay/proxy). This is
-  //    the primary path: real followers, recent posts, live ER, reel-forecast
-  //    inputs. Falls through to the DB if it fails.
-  const { user: u, notFound } = await fetchLiveUser(handle);
+  // 0) PRIMARY: account-free public-page scraper (lib/public-profile.ts). Reads
+  //    the logged-out profile page + each grid post's page through the home-IP og
+  //    proxy — no cookies or service accounts, so nothing can be suspended.
+  //    Cache-first (24h in `creators`); "Refresh live" (force=1) re-scrapes.
+  const scraped = await scrapePublicProfileCached(handle, { force });
+  if (scraped.status === 'ok' && scraped.profile.followers > 0) {
+    return publicDrawerResponse(scraped.profile, await demoPromise, await locPromise);
+  }
+
+  // 1) LEGACY: the cookie scraper (through the residential relay/proxy). Only
+  //    useful while service accounts are healthy; falls through to the DB if it
+  //    fails. A public-page not_found also counts as confirmed-gone for pruning.
+  const live =
+    process.env.IG_ACCOUNT_POOL === 'on'
+      ? await fetchLiveUser(handle)
+      : { user: null as LiveUser | null, notFound: false };
+  const u = live.user;
+  const notFound = live.notFound || scraped.status === 'not_found';
   if (u && u.username) {
     const edges = u.edge_owner_to_timeline_media?.edges ?? [];
     const followers = u.edge_followed_by?.count ?? 0;

@@ -16,6 +16,11 @@
 
 import { igFetch } from './ig-fetch';
 import { ogFetch, ogMeta, ogImage, decodeEntities } from './og-proxy';
+
+// The logged-in service-account pool (web_profile_info via the relay) is OFF by
+// default: those accounts were suspended and the account-free public-page path
+// (og proxy) now serves profiles. Set IG_ACCOUNT_POOL=on to try the pool first again.
+const ACCOUNT_POOL_ENABLED = process.env.IG_ACCOUNT_POOL === 'on';
 import { apifyHashtag, apifyProfileOrNull, apifyProfilesBatch } from './apify';
 import type { ScrapedProfile } from './instagram-scraper';
 
@@ -542,6 +547,15 @@ async function fetchProfile(
   budgetMs: number,
   allowApify = false,
 ): Promise<RawUser | null> {
+  // ACCOUNT-FREE FIRST: the logged-out public page via the og proxy. No cookies or
+  // service accounts, so it works with the pool suspended. The cookie path below
+  // only runs when explicitly re-enabled (IG_ACCOUNT_POOL=on).
+  if (!ACCOUNT_POOL_ENABLED) {
+    const viaOg = await ogPageToRawUser(username, Math.min(8_000, budgetMs), { engagement: allowApify }).catch(() => null);
+    if (viaOg) return viaOg;
+    if (allowApify) return await apifyProfileAsRawUser(username);
+    return null;
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.min(12_000, budgetMs));
   try {
@@ -619,6 +633,12 @@ async function fetchProfileWithStatus(
   username: string,
   budgetMs: number,
 ): Promise<{ user: RawUser | null; status: number }> {
+  if (!ACCOUNT_POOL_ENABLED) {
+    // Account-free: public page only. 200 = resolved; 0 = couldn't confirm (the
+    // caller keeps it as an unconfirmed stub, same as a relay outage).
+    const viaOg = await ogPageToRawUser(username, Math.min(8_000, budgetMs), { engagement: true }).catch(() => null);
+    return viaOg ? { user: viaOg, status: 200 } : { user: null, status: 0 };
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.min(12_000, budgetMs));
   try {

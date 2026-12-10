@@ -86,8 +86,17 @@ exec caffeinate -i bash -c '
   # cloudflared process-liveness alone never catches a dead edge, so we curl the
   # real URL and cycle on any non-2xx/3xx (curl -f) or NXDOMAIN (000). Also revives
   # the proxy itself if it dies.
+  TICK=0
   while true; do
     sleep 30
+
+    # (0) every ~2 min, nudge the account-free enrichment job on prod. It scrapes
+    # a few creators through THIS proxy, so it belongs with this keeper (the old
+    # account-based relay is no longer needed for it).
+    TICK=$((TICK + 1))
+    if [ $((TICK % 4)) -eq 0 ]; then
+      curl -s -m70 "https://influencer-intel-platform.vercel.app/api/cron/enrich" >/dev/null 2>&1 &
+    fi
 
     # catch a late URL if cloudflared was slow to print its banner
     if [ -z "$TUNNEL_URL" ] && kill -0 "$CF_PID" 2>/dev/null; then
